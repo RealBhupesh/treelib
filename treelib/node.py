@@ -30,8 +30,9 @@ import uuid
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Union, cast
 from warnings import warn
+from weakref import WeakValueDictionary
 
-from .exceptions import NodePropertyError
+from .exceptions import DuplicatedNodeIdError, NodePropertyError
 from .misc import deprecated
 
 if sys.version_info >= (3, 9):
@@ -42,6 +43,14 @@ else:
     StrList = List[str]  # Python 3.8 and earlier
     StrDict = Dict[str, Optional[str]]
     StrListDict = Dict[str, List[str]]
+
+
+class _TreeRegistry(WeakValueDictionary):
+    """Weak references to the trees holding a node, keyed by ``id(tree)``."""
+
+    def __reduce__(self) -> Any:
+        # Weak references can't be pickled. Tree.__setstate__ registers the nodes again.
+        return self.__class__, ()
 
 
 class Node(object):
@@ -142,6 +151,9 @@ class Node(object):
         # for retro-compatibility on bpointer/fpointer
         self._initial_tree_id: Optional[str] = None
 
+        #: trees to keep in sync when the identifier changes
+        self._trees = _TreeRegistry()
+
     def __lt__(self, other: "Node") -> bool:
         """
         Compare nodes for sorting based on their tags.
@@ -180,6 +192,10 @@ class Node(object):
         """
         if self._initial_tree_id is None:
             self._initial_tree_id = tree_id
+
+    def _register_tree(self, tree: Any) -> None:
+        """Remember a tree holding this node, so that it follows identifier changes."""
+        self._trees[id(tree)] = tree
 
     def _set_identifier(self, nid: Optional[str]) -> None:
         """
@@ -522,28 +538,36 @@ class Node(object):
         """
         Set the unique identifier of this node.
 
-        Updates the node's identifier while maintaining data integrity.
-        The new identifier must be unique within any trees containing this node.
+        Updates the node's identifier in every tree containing this node.
+        The new identifier must be unique within these trees.
 
         Args:
             value: New unique identifier for this node. Cannot be None.
 
-        Warning:
-            Changing a node's identifier while it exists in trees can break
-            tree integrity. Use Tree.update_node() for safe identifier changes.
+        Raises:
+            DuplicatedNodeIdError: If another node already uses the identifier
+                in a tree containing this node.
 
         Example:
             Updating node identifier::
 
                 node.identifier = "new_unique_id"
 
-                # Better approach when node is in a tree:
+                # Equivalent when node is in a tree:
                 tree.update_node("old_id", identifier="new_id")
         """
         if value is None:
             print("WARNING: node ID can not be None")
-        else:
+        elif value != self._identifier:
+            old = self.identifier
+            # The node may have left some of these trees since it was added
+            trees = [tree for tree in self._trees.values() if tree._nodes.get(old) is self]
+            for tree in trees:
+                if value in tree._nodes:
+                    raise DuplicatedNodeIdError("Can't rename node '%s' to existing ID '%s'" % (old, value))
             self._set_identifier(value)
+            for tree in trees:
+                tree._rename_node(old, value)
 
     def is_leaf(self, tree_id: Optional[str] = None) -> bool:
         """

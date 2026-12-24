@@ -4,8 +4,10 @@ from __future__ import unicode_literals
 
 import json
 import os
+import pickle
 import sys
 import unittest
+from copy import copy, deepcopy
 
 from treelib import Node, Tree
 from treelib.exceptions import (
@@ -678,17 +680,55 @@ Hárry
         except LoopError:
             pass
 
-    def test_modify_node_identifier_directly_failed(self):
+    def test_modify_node_identifier_directly(self):
         tree = Tree()
         tree.create_node("Harry", "harry")
         tree.create_node("Jane", "jane", parent="harry")
         n = tree.get_node("jane")
         self.assertTrue(n.identifier == "jane")
 
-        # Failed to modify
+        # Success to modify
         n.identifier = "xyz"
-        self.assertTrue(tree.get_node("xyz") is None)
-        self.assertTrue(tree.get_node("jane").identifier == "xyz")
+        self.assertTrue(tree.get_node("jane") is None)
+        self.assertTrue(tree.get_node("xyz").identifier == "xyz")
+
+    def test_modify_node_identifier_directly_updates_tree(self):
+        """Setting Node.identifier keeps every tree holding the node in sync (issue #200)"""
+        tree = Tree()
+        tree.create_node("Root", "root")
+        tree.create_node("Child", "child", parent="root")
+        tree.create_node("Leaf", "leaf", parent="child")
+        shared = tree.subtree("child")
+        copies = [tree, deepcopy(tree), pickle.loads(pickle.dumps(tree))]
+
+        for t in copies:
+            node = t["child"]
+            node.identifier = "renamed"
+            self.assertEqual(set(t.nodes), {"root", "renamed", "leaf"})
+            self.assertIs(t["renamed"], node)
+            self.assertEqual(t.children("root"), [node])
+            self.assertEqual(t.is_branch("root"), ["renamed"])
+            self.assertIs(t.parent("leaf"), node)
+
+            t["root"].identifier = "top"
+            self.assertEqual(t.root, "top")
+            self.assertEqual(t.parent("renamed").identifier, "top")
+
+        # The node is shared with the shallow subtree, where it is the root
+        self.assertEqual(shared.root, "renamed")
+        self.assertEqual(set(shared.nodes), {"renamed", "leaf"})
+
+        # copy.copy() gives a tree sharing the same nodes
+        twin = copy(tree)
+        tree["top"].identifier = "root"
+        self.assertEqual((tree.root, twin.root), ("root", "root"))
+        tree["root"].identifier = "top"
+
+        # An identifier already in use is rejected and nothing changes
+        with self.assertRaises(DuplicatedNodeIdError):
+            tree["leaf"].identifier = "top"
+        self.assertEqual(tree["leaf"].identifier, "leaf")
+        self.assertEqual(set(tree.nodes), {"top", "renamed", "leaf"})
 
     def test_modify_node_identifier_recursively(self):
         tree = Tree()

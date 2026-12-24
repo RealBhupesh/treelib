@@ -234,6 +234,7 @@ class Tree(object):
             for nid, node in iteritems(tree.nodes):
                 new_node = deepcopy(node) if deep else node
                 self._nodes[nid] = new_node
+                new_node._register_tree(self)
                 if tree.identifier != self._identifier:
                     new_node.clone_pointers(tree.identifier, self._identifier)
 
@@ -354,6 +355,15 @@ class Tree(object):
             self._identifier = str(uuid.uuid1())
         else:
             self._identifier = nid
+
+    def __setstate__(self, state: Any) -> None:
+        """Restore a copied or unpickled tree and register it with its nodes."""
+        state, slots = state if isinstance(state, tuple) else (state, None)
+        self.__dict__.update(state or {})
+        for name, value in (slots or {}).items():
+            setattr(self, name, value)
+        for node in self._nodes.values():
+            node._register_tree(self)
 
     def __getitem__(self, key: str) -> Node:
         """
@@ -659,6 +669,7 @@ class Tree(object):
 
         pid = cast(str, pid)
         self._nodes.update({node.identifier: node})
+        node._register_tree(self)
         self.__update_fpointer(pid, node.identifier, self.node_class.ADD)
         self.__update_bpointer(node.identifier, pid)
         node.set_initial_tree_id(cast(str, self._identifier))
@@ -1582,6 +1593,7 @@ class Tree(object):
             if deep:
                 node = deepcopy(new_tree[node])
             self._nodes.update({cid: node})
+            node._register_tree(self)
             node.clone_pointers(new_tree.identifier, self._identifier)
 
         self.__update_bpointer(new_tree.root, nid)
@@ -1688,6 +1700,7 @@ class Tree(object):
             if id_ == self.root:
                 self.root = None
             st._nodes.update({id_: self._nodes.pop(id_)})
+            st[id_]._register_tree(st)
             st[id_].clone_pointers(cast(str, self._identifier), cast(str, st.identifier))
             st[id_].reset_pointers(self._identifier)
             if id_ == nid:
@@ -1928,6 +1941,7 @@ class Tree(object):
         st.root = nid
         for node_n in self.expand_tree(nid):
             st._nodes.update({self[node_n].identifier: self[node_n]})
+            st[node_n]._register_tree(st)
             # define nodes parent/children in this tree
             # all pointers are the same as copied tree, except the root
             st[node_n].clone_pointers(cast(str, self._identifier), cast(str, st.identifier))
@@ -1935,6 +1949,31 @@ class Tree(object):
                 # reset root parent for the new tree
                 st[node_n].set_predecessor(None, st.identifier)
         return st
+
+    def _rename_node(self, old: str, new: str) -> None:
+        """
+        Follow the identifier change of a node, called by the Node.identifier setter.
+
+        * Update tree registration of var _nodes
+        * Update parent's followers
+        * Update children's parents
+        * Update tree root if necessary
+        """
+        # Trees made by copy.copy() share _nodes, which may be updated already
+        if old in self._nodes:
+            self._nodes[new] = self._nodes.pop(old)
+        node = self._nodes[new]
+
+        parent = node.predecessor(self._identifier)
+        # Trees with the same identifier share pointers, which may be updated already
+        if parent is not None and old in self[parent].successors(self._identifier):
+            self[parent].update_successors(old, mode=self.node_class.REPLACE, replace=new, tree_id=self._identifier)
+
+        for child in node.successors(self._identifier):
+            self[child].set_predecessor(new, self._identifier)
+
+        if self.root == old:
+            self.root = new
 
     def update_node(self, nid: str, **attrs) -> None:
         """
@@ -1947,29 +1986,8 @@ class Tree(object):
         cn = self[nid]
         for attr, val in iteritems(attrs):
             if attr == "identifier":
-                # Updating node id meets following contraints:
-                # * Update node identifier property
-                # * Update parent's followers
-                # * Update children's parents
-                # * Update tree registration of var _nodes
-                # * Update tree root if necessary
-                cn = self._nodes.pop(nid)
-                setattr(cn, "identifier", val)
-                self._nodes[val] = cn
-
-                if cn.predecessor(self._identifier) is not None:
-                    self[cn.predecessor(self._identifier)].update_successors(
-                        nid,
-                        mode=self.node_class.REPLACE,
-                        replace=val,
-                        tree_id=self._identifier,
-                    )
-
-                for fp in cn.successors(self._identifier):
-                    self[fp].set_predecessor(val, self._identifier)
-
-                if self.root == nid:
-                    self.root = val
+                # The identifier setter updates the trees holding the node
+                cn.identifier = val
             else:
                 setattr(cn, attr, val)
 
